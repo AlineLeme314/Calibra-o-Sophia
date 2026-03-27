@@ -1,151 +1,98 @@
 import streamlit as st
 import pandas as pd
-import math
-from pathlib import Path
+from src.crawler import NewsCrawler
+from src.extractor import EntityExtractor
+from src.sentiment import SentimentAnalyzer
+from src.cache import Database
+from src.correlation import CorrelationEngine
 
-# Set the title and favicon that appear in the Browser's tab bar.
+# Page config
 st.set_page_config(
-    page_title='GDP dashboard',
-    page_icon=':earth_americas:', # This is an emoji shortcode. Could be a URL too.
+    page_title="OSINT Intelligence Dashboard",
+    page_icon="🕵️",
+    layout="wide"
 )
 
-# -----------------------------------------------------------------------------
-# Declare some useful functions.
+# Initialize components
+@st.cache_resource
+def init_db():
+    return Database()
 
-@st.cache_data
-def get_gdp_data():
-    """Grab GDP data from a CSV file.
+db = init_db()
+crawler = NewsCrawler()
+extractor = EntityExtractor()
+sentiment_analyzer = SentimentAnalyzer()
+correlation_engine = CorrelationEngine(db)
 
-    This uses caching to avoid having to read the file every time. If we were
-    reading from an HTTP endpoint instead of a file, it's a good idea to set
-    a maximum age to the cache with the TTL argument: @st.cache_data(ttl='1d')
-    """
+# Sidebar
+st.sidebar.title("🕵️ OSINT Control")
+rss_url = st.sidebar.text_input("RSS Feed URL", "https://g1.globo.com/rss/g1/")
+if st.sidebar.button("Fetch and Process"):
+    with st.spinner("Crawling and analyzing..."):
+        articles = crawler.fetch_feed(rss_url)
+        for article in articles:
+            # Analyze sentiment
+            score, label = sentiment_analyzer.analyze(article['content'])
+            article['sentiment_score'] = score
+            article['sentiment_label'] = label
 
-    # Instead of a CSV on disk, you could read from an HTTP endpoint here too.
-    DATA_FILENAME = Path(__file__).parent/'data/gdp_data.csv'
-    raw_gdp_df = pd.read_csv(DATA_FILENAME)
+            # Extract entities
+            entities = extractor.extract_all(article['content'])
 
-    MIN_YEAR = 1960
-    MAX_YEAR = 2022
+            # Save to cache
+            db.save_article(article, entities)
+        st.sidebar.success(f"Processed {len(articles)} articles!")
 
-    # The data above has columns like:
-    # - Country Name
-    # - Country Code
-    # - [Stuff I don't care about]
-    # - GDP for 1960
-    # - GDP for 1961
-    # - GDP for 1962
-    # - ...
-    # - GDP for 2022
-    #
-    # ...but I want this instead:
-    # - Country Name
-    # - Country Code
-    # - Year
-    # - GDP
-    #
-    # So let's pivot all those year-columns into two: Year and GDP
-    gdp_df = raw_gdp_df.melt(
-        ['Country Code'],
-        [str(x) for x in range(MIN_YEAR, MAX_YEAR + 1)],
-        'Year',
-        'GDP',
-    )
+# Main content
+st.title("Intelligence Dashboard")
 
-    # Convert years from string to integers
-    gdp_df['Year'] = pd.to_numeric(gdp_df['Year'])
+tabs = st.tabs(["Articles", "Entities", "Correlations"])
 
-    return gdp_df
+with tabs[0]:
+    st.header("Processed News Articles")
+    articles_data = db.get_articles()
+    if articles_data:
+        df_articles = pd.DataFrame(articles_data)
+        st.dataframe(df_articles[['title', 'published', 'sentiment_label', 'sentiment_score', 'link']], use_container_width=True)
 
-gdp_df = get_gdp_data()
+        selected_article_title = st.selectbox("View details for article:", df_articles['title'].tolist())
+        if selected_article_title:
+            article = next(a for a in articles_data if a['title'] == selected_article_title)
+            st.subheader(article['title'])
+            st.write(f"**Date:** {article['published']}")
+            st.write(f"**Sentiment:** {article['sentiment_label']} ({article['sentiment_score']:.2f})")
+            st.write("**Summary:**")
+            st.write(article['summary'])
 
-# -----------------------------------------------------------------------------
-# Draw the actual page
+            entities = db.get_entities_for_article(article['id'])
+            if entities:
+                st.write("**Extracted Entities:**")
+                st.table(pd.DataFrame(entities))
+    else:
+        st.info("No articles in cache yet. Use the sidebar to fetch some!")
 
-# Set the title that appears at the top of the page.
-'''
-# :earth_americas: GDP dashboard
+with tabs[1]:
+    st.header("Extracted Entities")
+    entities_data = db.get_all_entities()
+    if entities_data:
+        df_entities = pd.DataFrame(entities_data)
+        # Count occurrences of each entity
+        entity_counts = df_entities.groupby(['entity_type', 'entity_value']).size().reset_index(name='count')
+        st.dataframe(entity_counts.sort_values(by='count', ascending=False), use_container_width=True)
+    else:
+        st.info("No entities found yet.")
 
-Browse GDP data from the [World Bank Open Data](https://data.worldbank.org/) website. As you'll
-notice, the data only goes to 2022 right now, and datapoints for certain years are often missing.
-But it's otherwise a great (and did I mention _free_?) source of data.
-'''
+with tabs[2]:
+    st.header("Entity Correlations")
+    correlated_groups = correlation_engine.get_correlated_articles()
+    if correlated_groups:
+        for group in correlated_groups:
+            with st.expander(f"Entity: {group['entity']} (found in {len(group['articles'])} articles)"):
+                for art in group['articles']:
+                    st.write(f"- [{art['title']}]({art['link']}) ({art['published']})")
+    else:
+        st.info("No correlations found yet. Try fetching more data.")
 
-# Add some spacing
-''
-''
-
-min_value = gdp_df['Year'].min()
-max_value = gdp_df['Year'].max()
-
-from_year, to_year = st.slider(
-    'Which years are you interested in?',
-    min_value=min_value,
-    max_value=max_value,
-    value=[min_value, max_value])
-
-countries = gdp_df['Country Code'].unique()
-
-if not len(countries):
-    st.warning("Select at least one country")
-
-selected_countries = st.multiselect(
-    'Which countries would you like to view?',
-    countries,
-    ['DEU', 'FRA', 'GBR', 'BRA', 'MEX', 'JPN'])
-
-''
-''
-''
-
-# Filter the data
-filtered_gdp_df = gdp_df[
-    (gdp_df['Country Code'].isin(selected_countries))
-    & (gdp_df['Year'] <= to_year)
-    & (from_year <= gdp_df['Year'])
-]
-
-st.header('GDP over time', divider='gray')
-
-''
-
-st.line_chart(
-    filtered_gdp_df,
-    x='Year',
-    y='GDP',
-    color='Country Code',
-)
-
-''
-''
-
-
-first_year = gdp_df[gdp_df['Year'] == from_year]
-last_year = gdp_df[gdp_df['Year'] == to_year]
-
-st.header(f'GDP in {to_year}', divider='gray')
-
-''
-
-cols = st.columns(4)
-
-for i, country in enumerate(selected_countries):
-    col = cols[i % len(cols)]
-
-    with col:
-        first_gdp = first_year[first_year['Country Code'] == country]['GDP'].iat[0] / 1000000000
-        last_gdp = last_year[last_year['Country Code'] == country]['GDP'].iat[0] / 1000000000
-
-        if math.isnan(first_gdp):
-            growth = 'n/a'
-            delta_color = 'off'
-        else:
-            growth = f'{last_gdp / first_gdp:,.2f}x'
-            delta_color = 'normal'
-
-        st.metric(
-            label=f'{country} GDP',
-            value=f'{last_gdp:,.0f}B',
-            delta=growth,
-            delta_color=delta_color
-        )
+# Footer
+st.divider()
+st.caption("OSINT Crawler & Analysis System - Built for Intelligence Analysis")
